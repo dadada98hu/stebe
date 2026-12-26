@@ -142,6 +142,10 @@ private enum CoreTextCaptureBridge {
         return unsafeBitCast(sym, to: FreeFn.self)
     }()
 
+    static var isLoaded: Bool {
+        beginPtr != nil && endPtr != nil
+    }
+
     static func beginCapture(layerHeightPx: CGFloat, pixelScale: CGFloat) {
         beginPtr?(Double(layerHeightPx), Double(pixelScale))
     }
@@ -4753,9 +4757,22 @@ public final class LiveLayerToHtmlFragmentExporter {
                 var fastTruncated = false
                 var fastScore: Double = 0
                 let layerArea = max(1.0, Double(windowFramePt.width * windowFramePt.height))
+                let coreTextLoaded = CoreTextCaptureBridge.isLoaded
                 for item in harvestedMetadata {
-                    let cand = (item.uiLabelText?.isEmpty == false ? item.uiLabelText! : item.accessibilityLabel)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    // Only short-circuit CoreText capture when UIKit already measured a real UILabel,
+                    // or when the CoreText interposer dylib is not loaded (e.g. simulator capture).
+                    // SwiftUI AccessibilityNode entries carry untruncated accessibilityLabel strings
+                    // with uiLabelIsTruncated == false, which would hide ellipsis truncation from
+                    // optical_redline.
+                    let uiLabelText = item.uiLabelText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let cand: String
+                    if !uiLabelText.isEmpty {
+                        cand = uiLabelText
+                    } else if !coreTextLoaded {
+                        cand = item.accessibilityLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else {
+                        continue
+                    }
                     guard !cand.isEmpty else { continue }
                     if item.isInteractive && item.uiLabelText == nil &&
                         (item.frameInWindowPt.height > windowFramePt.height * 1.4 || item.frameInWindowPt.width > windowFramePt.width * 1.4)
@@ -4784,7 +4801,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                     CoreTextCaptureBridge.beginCapture(layerHeightPx: pdfRect.height, pixelScale: pixelScale)
                     let pdfRenderer = UIGraphicsPDFRenderer(bounds: pdfRect)
                     let drawTraits = UITraitCollection(userInterfaceStyle: job.appearance.uiInterfaceStyle)
-                    _ = pdfRenderer.pdfData { ctx in
+                    let pdfData = pdfRenderer.pdfData { ctx in
                         drawTraits.performAsCurrent {
                             ctx.beginPage()
                             ctx.cgContext.scaleBy(x: pixelScale, y: pixelScale)
@@ -4817,6 +4834,28 @@ public final class LiveLayerToHtmlFragmentExporter {
                             }
                         }
                         isTruncated = rawRuns.contains(where: { $0.truncated }) || resolvedText.hasSuffix("…")
+                        if resolvedText.isEmpty && isTruncated {
+                            var pdfSeq = 0
+                            let pdfResult = QuartzPdfVectorAndTextExtractor.extractSvg(
+                                fromPdfData: pdfData,
+                                boundsPt: layer.bounds.size,
+                                pixelScale: pixelScale,
+                                isSwiftUiDrawingLayer: true,
+                                idPrefix: "native-trunc",
+                                nextUniqueId: {
+                                    pdfSeq += 1
+                                    return pdfSeq
+                                }
+                            )
+                            resolvedText = pdfResult.textRuns
+                                .map { $0.text.trimmingCharacters(in: .newlines) }
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " ")
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                        if isTruncated && !resolvedText.isEmpty && !resolvedText.hasSuffix("…") {
+                            resolvedText += "…"
+                        }
                         intrinsicWidthPt = Double(reportedBoxRect.width)
                     }
                 }
@@ -4829,12 +4868,15 @@ public final class LiveLayerToHtmlFragmentExporter {
             }
             let matchedItem = matched?.item
             let meta = matchedItem?.metadata
-            if resolvedText.isEmpty, let matchedItem, matchedItem.isInteractive {
+            if resolvedText.isEmpty, let matchedItem, (matchedItem.isInteractive || isTruncated) {
                 let fallbackLabel = (matchedItem.uiLabelText?.isEmpty == false ? matchedItem.uiLabelText! : matchedItem.accessibilityLabel)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !fallbackLabel.isEmpty {
                     resolvedText = fallbackLabel
                 }
+            }
+            if resolvedText.isEmpty && isTruncated {
+                resolvedText = "…"
             }
             let effectiveHasText = !resolvedText.isEmpty
 
@@ -4847,7 +4889,7 @@ public final class LiveLayerToHtmlFragmentExporter {
             let isInteractive = matchedItem?.isInteractive ?? (layer.delegate is UIControl)
 
             var currentNodeIdForChildren = parentNodeId
-            if !isRoot && (effectiveHasText || isDivider || isIcon || isInteractive || meta != nil) {
+            if !isRoot && (effectiveHasText || isTruncated || isDivider || isIcon || isInteractive || meta != nil) {
                 let nodeId = nextNodeId(meta?.nodeId)
                 currentNodeIdForChildren = nodeId
 
